@@ -8,10 +8,10 @@
 cargo run -- capture "https://www.douyin.com/search/AAA%E5%AE%87%E5%AE%99%E8%BE%B9%E8%A7%92%E6%96%99?aid=649a2b98-97cb-496c-82dc-a55f94f80a81&modal_id=7723612505989336370&type=general"
 
 # B站（自动识别 BV 号、.m4s DASH 音视频双轨与 Referer）
-cargo run -- capture "https://www.bilibili.com/video/BV1GJ411x7h7/"
+cargo run -- capture "https://www.bilibili.com/video/BV1ptt66WENJ/"
 
-# 腾讯视频（仅支持非 DRM / 非加密明文流）
-cargo run -- capture "https://v.qq.com/x/page/<vid>.html"
+# 腾讯视频（非 DRM 公开流，自动按序无损拼接 .ts 分片；长视频可调大 --timeout）
+cargo run -- capture "https://v.qq.com/x/page/x3300ciwy89.html" --timeout 60
 ```
 
 ## 多站点支持矩阵
@@ -116,6 +116,22 @@ douyin-sniffer fetch <video_stream_id> <audio_stream_id>
 douyin-sniffer export <video_stream_id> --audio-stream-id <audio_stream_id>
 ```
 
+## 三平台端到端实测验证与引导
+
+完整实测日志与 `ffprobe` 核验输出见：[docs/e2e-verification-report.md](docs/e2e-verification-report.md)。
+
+| 平台 | 实测样本 | 捕获形态 | 导出结果（`ffprobe` 核验） | 建议参数与注意事项 |
+| :--- | :--- | :--- | :--- | :--- |
+| 抖音 | `AAA宇宙边角料`（`7723612505989336370`） | DASH fMP4 双轨 | `2777.27s`（46分17秒）· `151.3 MB` · `hevc` 1280x720 + `aac` | 默认参数即可；自动过滤 `uuu_265.mp4` 探测片并 `fetch` 拉全量 |
+| B站 | `Rust很好，但是大部分公司用不上！`（`BV1ptt66WENJ`） | DASH `.m4s` 双轨 | `148.84s`（02分29秒完整，耗时 6s）· `2.64 MB` · `av1` 640x360 + `aac` | 未登录默认下发 360P/480P；如需 1080P+ 请用 `proxy` 手动模式配合已登录浏览器 |
+| 腾讯视频（非加密公开流） | `治愈！延时摄影记录花开的瞬间`（`x3300ciwy89`） | 索引 `.ts` 分片拼接 | `58.44s`（20s 窗口拼合 5 片 `index=0..4`）· `2.34 MB` · `hevc` 864x486 + `aac` | 播放器按播放进度分段拉取 `.ts`，如需采满整片请调大 `--timeout`（如 `--timeout 120`）；加密/DRM 流会被主动拒绝 |
+
+### 常见问题与排查引导
+
+1. **页面弹出登录或滑块验证导致 `capture` 超时**：改用「方式二：分步手动模式」，先跑 `douyin-sniffer proxy --addr 127.0.0.1:8888 --target-url "<URL>"`，在挂载代理的浏览器中手动完成登录后播放，再执行 `search` / `fetch` / `export`。
+2. **腾讯视频只导出前几十秒**：腾讯视频非加密公开流不单独请求 `.m3u8`，而是按播放器缓冲节奏逐片拉取 `index=0, 1, 2...` 的 `.ts` 分片；增大 `capture` 的 `--timeout`（略高于视频缓冲耗时）即可采集更多或全部分片并自动无损拼接。
+3. **提示 `refusing encrypted/DRM HLS playlist` 或抓不到清晰流**：目标视频启用了 `#EXT-X-KEY` 加密或 Widevine/FairPlay DRM，本工具按合规边界主动拒绝解密。
+
 ## CLI 命令一览
 
 | 命令 | 说明 |
@@ -136,7 +152,7 @@ douyin-sniffer export <video_stream_id> --audio-stream-id <audio_stream_id>
 cargo test
 ```
 
-包含 5 项单元测试（URL 解析、`Content-Range` 解析、媒体类型识别、乱序/重叠区间合并与 FTS5 检索）以及 1 项端到端集成测试（本地生成真实 H.264 + AAC 视频 -> 模拟 206 乱序重叠分片服务 -> 经本地代理抓包重组 -> 搜索命中 -> FFmpeg 无损导出并用 `ffprobe` 校验）。
+包含 10 项单元测试（多站点 URL 解析、`Content-Range` 解析、媒体类型识别、B站 CDN 镜像归一化、`#EXT-X-KEY` 加密检测、乱序/重叠区间合并与 FTS5 检索）以及 1 项端到端集成测试（本地生成真实 H.264 + AAC 视频 -> 模拟 206 乱序重叠分片服务 -> 经本地代理抓包重组 -> 搜索命中 -> FFmpeg 无损导出并用 `ffprobe` 校验）。
 
 ## 合规说明
 
