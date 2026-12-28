@@ -1,8 +1,8 @@
 use crate::proxy::{run_proxy, ActiveSessionContext};
-use crate::remux::{probe_media, remux_to_mp4, ProbeSummary};
-use crate::sniffer::fetch_complete_stream;
+use crate::remux::{probe_media, remux_hls_url_to_mp4, remux_to_mp4, ProbeSummary};
+use crate::sniffer::{fetch_complete_stream, is_encrypted_hls_playlist};
 use crate::storage::{MediaStore, MediaStreamRecord, SearchFilter};
-use crate::url_parser::parse_douyin_url;
+use crate::url_parser::{parse_video_url, SiteKind};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -27,6 +27,7 @@ pub struct CaptureOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureResult {
+    pub site: SiteKind,
     pub modal_id: Option<String>,
     pub search_keyword: Option<String>,
     pub video_stream_id: String,
@@ -75,6 +76,13 @@ fn is_ignored_asset(url: &str) -> bool {
     lower.contains("uuu_265.mp4")
         || lower.contains("douyinstatic.com")
         || lower.contains("byteeffecttos.com")
+        || lower.contains("hdslb.com/bfs/static")
+        || lower.contains("bilivideo.com/bfs/")
+}
+
+fn is_hls_record(rec: &MediaStreamRecord) -> bool {
+    let ct = rec.content_type.to_ascii_lowercase();
+    ct.contains("mpegurl") || rec.url.to_ascii_lowercase().contains(".m3u8")
 }
 
 async fn classify_track(raw_path: &Path) -> TrackKind {
@@ -105,6 +113,12 @@ async fn classify_track(raw_path: &Path) -> TrackKind {
     let mut has_audio = false;
     if let Some(streams) = v["streams"].as_array() {
         for s in streams {
+            // Skip DRM / Common Encryption streams (encv / enca / cenc)
+            if let Some(tag) = s["codec_tag_string"].as_str() {
+                if tag == "encv" || tag == "enca" {
+                    return TrackKind::Unknown;
+                }
+            }
             match s["codec_type"].as_str() {
                 Some("video") => has_video = true,
                 Some("audio") => has_audio = true,
@@ -141,7 +155,7 @@ fn sanitize_filename(s: &str) -> String {
 /// 5. Stream-fetch remaining bytes for complete tracks
 /// 6. Losslessly remux into a verified faststart MP4
 pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult> {
-    let parsed = parse_douyin_url(&opts.url)?;
+    let parsed = parse_video_url(&opts.url)?;
     let target_open_url = parsed
         .canonical_video_url
         .clone()
@@ -224,6 +238,7 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_secs);
     let mut selected_video: Option<MediaStreamRecord> = None;
     let mut selected_audio: Option<MediaStreamRecord> = None;
+    let mut selected_hls: Option<MediaStreamRecord> = None;
     let mut is_muxed = false;
 
     while Instant::now() < deadline {
@@ -239,11 +254,19 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
             if is_ignored_asset(&rec.url) {
                 continue;
             }
+            if is_hls_record(&rec) {
+                if let Ok(text) = std::fs::read_to_string(&rec.raw_path) {
+                    if !is_encrypted_hls_playlist(&text) && text.contains("#EXTINF") {
+                        selected_hls = Some(rec);
+                        break;
+                    }
+                }
+                continue;
+            }
             let effective_size = rec.total_size.unwrap_or(rec.received_bytes);
             if effective_size < opts.min_media_bytes {
                 continue;
             }
-            // Prefer newly captured streams, or fallback if already indexed for this modal_id
             let _is_new = !existing_ids.contains(&rec.stream_id);
             let kind = classify_track(Path::new(&rec.raw_path)).await;
             match kind {
@@ -278,7 +301,7 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
             }
         }
 
-        if is_muxed || (selected_video.is_some() && selected_audio.is_some()) {
+        if selected_hls.is_some() || is_muxed || (selected_video.is_some() && selected_audio.is_some()) {
             break;
         }
     }
@@ -288,8 +311,35 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
     let _ = proxy_task.await;
     let _ = std::fs::remove_dir_all(&profile_dir);
 
+    if let Some(hls_rec) = selected_hls {
+        let out_path = opts.output.unwrap_or_else(|| {
+            let id_part = parsed
+                .modal_id
+                .as_deref()
+                .unwrap_or(&hls_rec.stream_id[..8]);
+            exports_dir.join(format!("{id_part}.mp4"))
+        });
+        let probe = remux_hls_url_to_mp4(
+            &hls_rec.url,
+            Some(Path::new(&hls_rec.raw_path)),
+            &parsed.referer,
+            &out_path,
+        )
+        .await?;
+        store.set_exported_mp4(&hls_rec.stream_id, &out_path.to_string_lossy())?;
+        return Ok(CaptureResult {
+            site: parsed.site,
+            modal_id: parsed.modal_id,
+            search_keyword: parsed.search_keyword,
+            video_stream_id: hls_rec.stream_id,
+            audio_stream_id: None,
+            output_mp4: out_path.to_string_lossy().to_string(),
+            probe,
+        });
+    }
+
     let video_rec = selected_video.context(
-        "timed out waiting for video stream; if the page requires login or verification, run `proxy` manually and complete verification in your browser",
+        "timed out waiting for unencrypted video stream; if the page requires login, verification, or uses DRM, DRM-protected content is not supported",
     )?;
 
     info!(
@@ -344,6 +394,7 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
     store.set_exported_mp4(&complete_video.stream_id, &out_path.to_string_lossy())?;
 
     Ok(CaptureResult {
+        site: parsed.site,
         modal_id: parsed.modal_id,
         search_keyword: parsed.search_keyword,
         video_stream_id: complete_video.stream_id,

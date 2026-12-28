@@ -67,6 +67,10 @@ impl HttpHandler for MediaSnifferHandler {
             .into_iter()
             .flatten()
         {
+            // Never overwrite page-level modal_id/keyword with media CDN stream query params (e.g. ?video_id=...).
+            if is_media_response("", candidate) {
+                continue;
+            }
             if let Ok(parsed) = parse_douyin_url(candidate) {
                 if parsed.modal_id.is_some() || parsed.search_keyword.is_some() {
                     let mut guard = self.session_ctx.lock().expect("session ctx poisoned");

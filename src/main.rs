@@ -1,10 +1,10 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use douyin_sniffer::proxy::{ensure_ca_files, run_proxy, ActiveSessionContext};
-use douyin_sniffer::remux::remux_to_mp4;
+use douyin_sniffer::remux::{remux_hls_url_to_mp4, remux_to_mp4};
 use douyin_sniffer::sniffer::fetch_complete_stream;
 use douyin_sniffer::storage::{MediaStore, SearchFilter};
-use douyin_sniffer::url_parser::parse_douyin_url;
+use douyin_sniffer::url_parser::{parse_video_url, referer_for_stream_url};
 use douyin_sniffer::workflow::{run_automated_capture, CaptureOptions};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -176,13 +176,10 @@ async fn main() -> Result<()> {
         }
 
         Commands::ParseUrl { url } => {
-            let parsed = parse_douyin_url(&url)?;
+            let parsed = parse_video_url(&url)?;
             println!("{}", serde_json::to_string_pretty(&parsed)?);
-            println!("\nNext step to capture via local proxy:");
-            println!(
-                "  douyin-sniffer proxy --addr 127.0.0.1:8888 --target-url \"{}\"",
-                parsed.raw_url
-            );
+            println!("\nNext step to capture automatically:");
+            println!("  douyin-sniffer capture \"{}\"", parsed.raw_url);
         }
 
         Commands::Capture {
@@ -210,10 +207,10 @@ async fn main() -> Result<()> {
             let store = MediaStore::open(&db_path)?;
             let initial_ctx = match target_url {
                 Some(ref u) => {
-                    let parsed = parse_douyin_url(u)?;
+                    let parsed = parse_video_url(u)?;
                     println!(
-                        "Pre-tagged session: modal_id={:?}, keyword={:?}",
-                        parsed.modal_id, parsed.search_keyword
+                        "Pre-tagged session: site={:?}, modal_id={:?}, keyword={:?}",
+                        parsed.site, parsed.modal_id, parsed.search_keyword
                     );
                     ActiveSessionContext {
                         modal_id: parsed.modal_id,
@@ -335,12 +332,25 @@ async fn main() -> Result<()> {
                 exports_dir.join(format!("{stem}-{}.mp4", &record.stream_id[..8]))
             });
 
-            let probe = remux_to_mp4(
-                &PathBuf::from(&record.raw_path),
-                audio_path.as_deref(),
-                &out_path,
-            )
-            .await?;
+            let probe = if record.content_type.to_ascii_lowercase().contains("mpegurl")
+                || record.url.to_ascii_lowercase().contains(".m3u8")
+            {
+                let referer = referer_for_stream_url(&record.url);
+                remux_hls_url_to_mp4(
+                    &record.url,
+                    Some(&PathBuf::from(&record.raw_path)),
+                    &referer,
+                    &out_path,
+                )
+                .await?
+            } else {
+                remux_to_mp4(
+                    &PathBuf::from(&record.raw_path),
+                    audio_path.as_deref(),
+                    &out_path,
+                )
+                .await?
+            };
 
             store.set_exported_mp4(&record.stream_id, &out_path.to_string_lossy())?;
             println!("Exported MP4: {}", out_path.display());

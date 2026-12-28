@@ -1,5 +1,6 @@
 use crate::storage::{MediaStore, MediaStreamRecord};
-use anyhow::{Context, Result};
+use crate::url_parser::referer_for_stream_url;
+use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
@@ -62,7 +63,9 @@ pub fn is_media_response(content_type: &str, url: &str) -> bool {
             || lower.contains(".m3u8")
             || lower.contains(".ts")
             || lower.contains("mime_type=video")
-            || lower.contains("video_id=");
+            || lower.contains("video_id=")
+            || lower.contains("bilivideo.com")
+            || lower.contains("bilivideo.cn");
     }
 
     false
@@ -75,20 +78,34 @@ pub fn compute_stream_id(raw_url: &str) -> String {
         Ok(u) => {
             let host = u.host_str().unwrap_or_default();
             let path = u.path();
-            // Strip rotating CDN edge host & signature prefix for TOS VOD paths like /<sig>/<ts>/video/tos/...
-            let canonical_path = if let Some(idx) = path.find("/video/tos/") {
-                &path[idx..]
+            // 1. Douyin TOS VOD: strip rotating CDN edge host & signature prefix /<sig>/<ts>/video/tos/...
+            if let Some(idx) = path.find("/video/tos/") {
+                let canonical_path = &path[idx..];
+                let video_id = u
+                    .query_pairs()
+                    .find(|(k, _)| k == "video_id" || k == "item_id" || k == "aweme_id")
+                    .map(|(k, v)| format!("{k}={v}"));
+                match video_id {
+                    Some(vid) => format!("{canonical_path}?{vid}"),
+                    None => canonical_path.to_string(),
+                }
+            } else if (host.contains("bilivideo.com") || host.contains("bilivideo.cn"))
+                && path.contains(".m4s")
+            {
+                // 2. Bilibili DASH .m4s: strip rotating mirror hostname (upos-sz-mirrorcos vs mirrorali)
+                let filename = path.rsplit('/').next().unwrap_or(path);
+                format!("bilibili/{filename}")
             } else {
-                path
-            };
-            let video_id = u
-                .query_pairs()
-                .find(|(k, _)| k == "video_id" || k == "item_id" || k == "aweme_id")
-                .map(|(k, v)| format!("{k}={v}"));
-            match video_id {
-                Some(vid) => format!("{canonical_path}?{vid}"),
-                None if path.contains("/video/tos/") => canonical_path.to_string(),
-                None => format!("{host}{canonical_path}"),
+                let video_id = u
+                    .query_pairs()
+                    .find(|(k, _)| {
+                        k == "video_id" || k == "item_id" || k == "aweme_id" || k == "vid"
+                    })
+                    .map(|(k, v)| format!("{k}={v}"));
+                match video_id {
+                    Some(vid) => format!("{host}{path}?{vid}"),
+                    None => format!("{host}{path}"),
+                }
             }
         }
         Err(_) => raw_url.to_string(),
@@ -98,6 +115,14 @@ pub fn compute_stream_id(raw_url: &str) -> String {
     hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
     hex::encode(&digest[..12])
+}
+
+/// Check whether an HLS (.m3u8) playlist declares encryption / DRM (`#EXT-X-KEY`).
+pub fn is_encrypted_hls_playlist(content: &str) -> bool {
+    content.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("#EXT-X-KEY:") && !t.contains("METHOD=NONE")
+    })
 }
 
 pub fn extension_for_content_type(content_type: &str, url: &str) -> &'static str {
@@ -195,15 +220,19 @@ pub async fn fetch_complete_stream(
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()?;
 
-    let mut resp = client
-        .get(&rec.url)
-        .header(http::header::REFERER, "https://www.douyin.com/")
+    let referer = referer_for_stream_url(&rec.url);
+    let mut req_builder = client.get(&rec.url);
+    if !referer.is_empty() {
+        req_builder = req_builder.header(http::header::REFERER, referer);
+    }
+
+    let mut resp = req_builder
         .send()
         .await
         .with_context(|| format!("failed requesting captured stream URL for {stream_id}"))?;
 
     if !resp.status().is_success() {
-        anyhow::bail!(
+        bail!(
             "upstream returned HTTP {} when fetching stream {stream_id}",
             resp.status()
         );
@@ -253,6 +282,28 @@ mod tests {
     fn detects_media_content_types() {
         assert!(is_media_response("video/mp4; charset=binary", "https://a/b"));
         assert!(is_media_response("application/vnd.apple.mpegurl", "https://a/b"));
+        assert!(is_media_response(
+            "application/octet-stream",
+            "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/1234-1-30080.m4s"
+        ));
         assert!(!is_media_response("text/html", "https://www.douyin.com/search/test"));
+    }
+
+    #[test]
+    fn normalizes_bilibili_cdn_m4s_across_mirror_hosts() {
+        let a = compute_stream_id("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/123456-1-30080.m4s?e=111&uipk=5");
+        let b = compute_stream_id("https://upos-sz-mirrorali.bilivideo.com/upgcxcode/12/34/123456-1-30080.m4s?e=222&uipk=5");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn detects_encrypted_hls_playlists() {
+        assert!(is_encrypted_hls_playlist(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.com/k\"\nseg1.ts"
+        ));
+        assert!(!is_encrypted_hls_playlist(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4.0,\nseg1.ts"
+        ));
+        assert!(!is_encrypted_hls_playlist("#EXTM3U\n#EXTINF:4.0,\nseg1.ts"));
     }
 }

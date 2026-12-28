@@ -1,11 +1,27 @@
 # douyin-sniffer
 
-基于 Rust 的本地 HTTPS 代理视频抓包、分片重组、FFmpeg 无损封装 MP4 与 SQLite FTS5 全文检索工具。
-输入一条抖音搜索页或视频页链接，一条 `capture` 命令即可自动拉起隔离 Chrome 走本地代理抓流、识别 DASH 音视频双轨、流式拉取全量字节并无损导出为标准 MP4。
+基于 Rust 的多站点本地 HTTPS 代理视频抓包、分片重组、FFmpeg 无损封装 MP4 与 SQLite FTS5 全文检索工具。
+支持抖音、B站（Bilibili）、腾讯视频（非加密公开流）及通用 MP4 / DASH / HLS 站点；输入视频或搜索页链接，一条 `capture` 命令即可自动拉起隔离 Chrome 走本地代理抓流、识别 DASH 双轨或明文 HLS、流式拉取全量字节并无损导出标准 MP4。
 
 ```bash
+# 抖音
 cargo run -- capture "https://www.douyin.com/search/AAA%E5%AE%87%E5%AE%99%E8%BE%B9%E8%A7%92%E6%96%99?aid=649a2b98-97cb-496c-82dc-a55f94f80a81&modal_id=7723612505989336370&type=general"
+
+# B站（自动识别 BV 号、.m4s DASH 音视频双轨与 Referer）
+cargo run -- capture "https://www.bilibili.com/video/BV1GJ411x7h7/"
+
+# 腾讯视频（仅支持非 DRM / 非加密明文流）
+cargo run -- capture "https://v.qq.com/x/page/<vid>.html"
 ```
+
+## 多站点支持矩阵
+
+| 站点 | URL 解析与身份提取 | 流形态与 CDN 处理 | 限制与合规边界 |
+| :--- | :--- | :--- | :--- |
+| 抖音（`douyin.com`） | 解析 `modal_id` / `aweme_id` / 搜索词与 `/video/<id>` | DASH fMP4 双轨（HEVC/H.264 + AAC），`/video/tos/` 剥离边缘节点归一化 | 不绕过登录/人机验证 |
+| B站（`bilibili.com`） | 解析 `BV` / `av` / `ep` 与 `search.bilibili.com` 关键词 | DASH `.m4s` 双轨，自动剥离 `bilivideo.com` 镜像节点差异并携带 `Referer` | 高码率/大会员内容需本机登录态；不绕过 DRM |
+| 腾讯视频（`v.qq.com`） | 解析 `vid`（`/x/page/<vid>.html`、`/x/cover/.../<vid>.html`）与搜索词 | 明文 HLS（`.m3u8` + `.ts`）或 MP4，携带 `https://v.qq.com/` `Referer` | **明确拒绝**含 `#EXT-X-KEY` 加密 HLS 或 Widevine/FairPlay DRM 流 |
+| 通用站点 | 保留原 URL 与 `origin` 作为 `Referer` | 自动识别单轨 MP4/FLV、DASH 双轨与明文 HLS `.m3u8` | 遇到 `encv`/`enca` 或 `#EXT-X-KEY` 加密流自动中止并报错 |
 
 ## 环境依赖
 

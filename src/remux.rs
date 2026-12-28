@@ -58,6 +58,59 @@ pub async fn remux_to_mp4(
     probe_media(output_mp4).await
 }
 
+/// Losslessly remux an unencrypted HLS (.m3u8) URL into a standard faststart MP4.
+/// Refuses encrypted/DRM-protected playlists containing `#EXT-X-KEY`.
+pub async fn remux_hls_url_to_mp4(
+    m3u8_url: &str,
+    captured_playlist_path: Option<&Path>,
+    referer: &str,
+    output_mp4: &Path,
+) -> Result<ProbeSummary> {
+    if let Some(p) = captured_playlist_path {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            if crate::sniffer::is_encrypted_hls_playlist(&text) {
+                bail!("refusing encrypted/DRM HLS playlist (#EXT-X-KEY detected); only unencrypted streams are supported");
+            }
+        }
+    }
+
+    if let Some(parent) = output_mp4.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error");
+
+    if !referer.is_empty() {
+        cmd.arg("-headers").arg(format!("Referer: {referer}\r\n"));
+    }
+
+    cmd.arg("-i")
+        .arg(m3u8_url)
+        .arg("-c")
+        .arg("copy")
+        .arg("-bsf:a")
+        .arg("aac_adtstoasc")
+        .arg("-movflags")
+        .arg("+faststart")
+        .arg(output_mp4);
+
+    let output = cmd
+        .output()
+        .await
+        .context("failed to execute ffmpeg for HLS remux")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg HLS remux failed: {stderr}");
+    }
+
+    probe_media(output_mp4).await
+}
+
 /// Inspect exported MP4 metadata via `ffprobe`.
 pub async fn probe_media(path: &Path) -> Result<ProbeSummary> {
     let output = Command::new("ffprobe")
