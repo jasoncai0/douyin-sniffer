@@ -111,6 +111,66 @@ pub async fn remux_hls_url_to_mp4(
     probe_media(output_mp4).await
 }
 
+/// Losslessly concatenate ordered MPEG-TS segments into a single faststart MP4.
+pub async fn remux_ts_segments_to_mp4(
+    segment_paths: &[&Path],
+    output_mp4: &Path,
+) -> Result<ProbeSummary> {
+    if segment_paths.is_empty() {
+        bail!("no TS segments provided for concatenation");
+    }
+    if let Some(parent) = output_mp4.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let list_path = std::env::temp_dir().join(format!(
+        "douyin-sniffer-concat-{}.txt",
+        std::process::id()
+    ));
+    let mut list_content = String::new();
+    for p in segment_paths {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let escaped = abs.to_string_lossy().replace('\'', "'\\''");
+        list_content.push_str(&format!("file '{escaped}'\n"));
+    }
+    std::fs::write(&list_path, list_content)?;
+
+    let output = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ])
+        .arg(&list_path)
+        .args([
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output_mp4)
+        .output()
+        .await
+        .context("failed to execute ffmpeg concat for TS segments")?;
+
+    let _ = std::fs::remove_file(&list_path);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg TS concat failed: {stderr}");
+    }
+
+    probe_media(output_mp4).await
+}
+
 /// Inspect exported MP4 metadata via `ffprobe`.
 pub async fn probe_media(path: &Path) -> Result<ProbeSummary> {
     let output = Command::new("ffprobe")

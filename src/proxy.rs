@@ -18,6 +18,7 @@ use tracing::{info, warn};
 pub struct ActiveSessionContext {
     pub modal_id: Option<String>,
     pub search_keyword: Option<String>,
+    pub lock_context: bool,
 }
 
 #[derive(Clone)]
@@ -63,22 +64,25 @@ impl HttpHandler for MediaSnifferHandler {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
 
-        for candidate in [Some(uri_str.as_str()), referer.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            // Never overwrite page-level modal_id/keyword with media CDN stream query params (e.g. ?video_id=...).
-            if is_media_response("", candidate) {
-                continue;
-            }
-            if let Ok(parsed) = parse_douyin_url(candidate) {
-                if parsed.modal_id.is_some() || parsed.search_keyword.is_some() {
-                    let mut guard = self.session_ctx.lock().expect("session ctx poisoned");
-                    if parsed.modal_id.is_some() {
-                        guard.modal_id = parsed.modal_id.clone();
-                    }
-                    if parsed.search_keyword.is_some() {
-                        guard.search_keyword = parsed.search_keyword.clone();
+        let locked = self.session_ctx.lock().expect("session ctx poisoned").lock_context;
+        if !locked {
+            for candidate in [Some(uri_str.as_str()), referer.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                // Never overwrite page-level modal_id/keyword with media CDN stream query params (e.g. ?video_id=...).
+                if is_media_response("", candidate) {
+                    continue;
+                }
+                if let Ok(parsed) = parse_douyin_url(candidate) {
+                    if parsed.modal_id.is_some() || parsed.search_keyword.is_some() {
+                        let mut guard = self.session_ctx.lock().expect("session ctx poisoned");
+                        if parsed.modal_id.is_some() {
+                            guard.modal_id = parsed.modal_id.clone();
+                        }
+                        if parsed.search_keyword.is_some() {
+                            guard.search_keyword = parsed.search_keyword.clone();
+                        }
                     }
                 }
             }
@@ -96,6 +100,10 @@ impl HttpHandler for MediaSnifferHandler {
             Some(u) => u.to_string(),
             None => return res,
         };
+
+        if !res.status().is_success() {
+            return res;
+        }
 
         let content_type = res
             .headers()

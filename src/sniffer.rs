@@ -45,6 +45,11 @@ pub fn is_media_response(content_type: &str, url: &str) -> bool {
         .trim()
         .to_ascii_lowercase();
 
+    let lower_url = url.to_ascii_lowercase();
+    if lower_url.contains(".m3u8") {
+        return true;
+    }
+
     if ct.starts_with("video/")
         || ct == "audio/mp4"
         || ct == "audio/mpeg"
@@ -56,16 +61,15 @@ pub fn is_media_response(content_type: &str, url: &str) -> bool {
     }
 
     if ct == "application/octet-stream" || ct.is_empty() {
-        let lower = url.to_ascii_lowercase();
-        return lower.contains(".mp4")
-            || lower.contains(".m4s")
-            || lower.contains(".flv")
-            || lower.contains(".m3u8")
-            || lower.contains(".ts")
-            || lower.contains("mime_type=video")
-            || lower.contains("video_id=")
-            || lower.contains("bilivideo.com")
-            || lower.contains("bilivideo.cn");
+        return lower_url.contains(".mp4")
+            || lower_url.contains(".m4s")
+            || lower_url.contains(".flv")
+            || lower_url.contains(".m3u8")
+            || lower_url.contains(".ts")
+            || lower_url.contains("mime_type=video")
+            || lower_url.contains("video_id=")
+            || lower_url.contains("bilivideo.com")
+            || lower_url.contains("bilivideo.cn");
     }
 
     false

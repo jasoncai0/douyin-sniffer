@@ -213,8 +213,9 @@ async fn main() -> Result<()> {
                         parsed.site, parsed.modal_id, parsed.search_keyword
                     );
                     ActiveSessionContext {
-                        modal_id: parsed.modal_id,
+                        modal_id: parsed.modal_id.clone(),
                         search_keyword: parsed.search_keyword,
+                        lock_context: parsed.modal_id.is_some(),
                     }
                 }
                 None => ActiveSessionContext::default(),

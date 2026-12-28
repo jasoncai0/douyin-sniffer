@@ -126,6 +126,7 @@ async fn end_to_end_proxy_range_reassembly_search_and_mp4_export() {
             ActiveSessionContext {
                 modal_id: parsed.modal_id,
                 search_keyword: parsed.search_keyword,
+                lock_context: true,
             },
             async {
                 let _ = rx.await;

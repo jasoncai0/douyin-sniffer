@@ -1,11 +1,13 @@
 use crate::proxy::{run_proxy, ActiveSessionContext};
-use crate::remux::{probe_media, remux_hls_url_to_mp4, remux_to_mp4, ProbeSummary};
+use crate::remux::{
+    probe_media, remux_hls_url_to_mp4, remux_to_mp4, remux_ts_segments_to_mp4, ProbeSummary,
+};
 use crate::sniffer::{fetch_complete_stream, is_encrypted_hls_playlist};
 use crate::storage::{MediaStore, MediaStreamRecord, SearchFilter};
 use crate::url_parser::{parse_video_url, SiteKind};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -83,6 +85,11 @@ fn is_ignored_asset(url: &str) -> bool {
 fn is_hls_record(rec: &MediaStreamRecord) -> bool {
     let ct = rec.content_type.to_ascii_lowercase();
     ct.contains("mpegurl") || rec.url.to_ascii_lowercase().contains(".m3u8")
+}
+
+fn is_ts_segment(rec: &MediaStreamRecord) -> bool {
+    let ct = rec.content_type.to_ascii_lowercase();
+    ct.contains("mp2t") || rec.raw_path.to_ascii_lowercase().ends_with(".ts")
 }
 
 async fn classify_track(raw_path: &Path) -> TrackKind {
@@ -192,6 +199,7 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
     let initial_ctx = ActiveSessionContext {
         modal_id: parsed.modal_id.clone(),
         search_keyword: parsed.search_keyword.clone(),
+        lock_context: parsed.modal_id.is_some(),
     };
 
     let proxy_task = tokio::spawn(async move {
@@ -261,6 +269,10 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
                         break;
                     }
                 }
+                continue;
+            }
+            // Individual HLS .ts chunks should not be treated as a full standalone video.
+            if is_ts_segment(&rec) {
                 continue;
             }
             let effective_size = rec.total_size.unwrap_or(rec.received_bytes);
@@ -336,6 +348,66 @@ pub async fn run_automated_capture(opts: CaptureOptions) -> Result<CaptureResult
             output_mp4: out_path.to_string_lossy().to_string(),
             probe,
         });
+    }
+
+    // Fallback for players (e.g. Tencent Video) that stream indexed MPEG-TS chunks directly without a separate .m3u8 request.
+    if selected_video.is_none() {
+        let all_for_modal = store.search(&SearchFilter {
+            modal_id: parsed.modal_id.clone(),
+            complete_only: true,
+            limit: 500,
+            ..Default::default()
+        })?;
+
+        let mut indexed_ts: BTreeMap<u64, MediaStreamRecord> = BTreeMap::new();
+        let mut fallback_idx: u64 = 10_000;
+        for rec in all_for_modal {
+            if is_ts_segment(&rec) && rec.received_bytes > 10_000 {
+                let idx = url::Url::parse(&rec.url)
+                    .ok()
+                    .and_then(|u| {
+                        u.query_pairs()
+                            .find(|(k, _)| k == "index")
+                            .and_then(|(_, v)| v.parse::<u64>().ok())
+                    })
+                    .unwrap_or_else(|| {
+                        fallback_idx += 1;
+                        fallback_idx
+                    });
+                indexed_ts.entry(idx).or_insert(rec);
+            }
+        }
+
+        if !indexed_ts.is_empty() {
+            let ordered: Vec<MediaStreamRecord> = indexed_ts.into_values().collect();
+            let first_id = ordered[0].stream_id.clone();
+            let path_bufs: Vec<PathBuf> = ordered
+                .iter()
+                .map(|r| PathBuf::from(&r.raw_path))
+                .collect();
+            let path_refs: Vec<&Path> = path_bufs.iter().map(|p| p.as_path()).collect();
+
+            let out_path = opts.output.unwrap_or_else(|| {
+                let id_part = parsed.modal_id.as_deref().unwrap_or(&first_id[..8]);
+                exports_dir.join(format!("{id_part}.mp4"))
+            });
+
+            info!(
+                segments = path_refs.len(),
+                "concatenating captured MPEG-TS segments into MP4"
+            );
+            let probe = remux_ts_segments_to_mp4(&path_refs, &out_path).await?;
+            store.set_exported_mp4(&first_id, &out_path.to_string_lossy())?;
+            return Ok(CaptureResult {
+                site: parsed.site,
+                modal_id: parsed.modal_id,
+                search_keyword: parsed.search_keyword,
+                video_stream_id: first_id,
+                audio_stream_id: None,
+                output_mp4: out_path.to_string_lossy().to_string(),
+                probe,
+            });
+        }
     }
 
     let video_rec = selected_video.context(
