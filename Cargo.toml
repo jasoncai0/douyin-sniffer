@@ -1,0 +1,31 @@
+[package]
+name = "douyin-sniffer"
+version = "0.1.0"
+edition = "2021"
+description = "Local HTTPS proxy media sniffer, stream reassembler, FFmpeg MP4 remuxer, and SQLite FTS5 search CLI."
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hudsucker = { version = "0.24", features = ["rcgen-ca", "rustls-client"] }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tempfile = "3"

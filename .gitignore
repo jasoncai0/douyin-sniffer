@@ -1,0 +1,15 @@
+/target
+/data
+/.cargo/config.toml
+.DS_Store
+.env
+*.crt
+*.key
+*.pem
+*.mp4
+*.flv
+*.ts
+*.m4s
+*.db
+*.db-shm
+*.db-wal
