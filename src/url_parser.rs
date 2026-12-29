@@ -64,6 +64,10 @@ pub fn detect_site(host: &str) -> SiteKind {
 pub fn referer_for_stream_url(stream_url: &str) -> String {
     if let Ok(u) = Url::parse(stream_url) {
         let host = u.host_str().unwrap_or_default();
+        let path = u.path();
+        if path.contains("/upgcxcode/") {
+            return SiteKind::Bilibili.default_referer().to_string();
+        }
         let site = detect_site(host);
         if site != SiteKind::Generic {
             return site.default_referer().to_string();
