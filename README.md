@@ -1,7 +1,7 @@
 # douyin-sniffer
 
 基于 Rust 的多站点本地 HTTPS 代理视频抓包、分片重组、FFmpeg 无损封装 MP4 与 SQLite FTS5 全文检索工具。
-支持抖音、B站（Bilibili）、腾讯视频（非加密公开流）及通用 MP4 / DASH / HLS 站点；输入视频或搜索页链接，一条 `capture` 命令即可自动拉起隔离 Chrome 走本地代理抓流、识别 DASH 双轨或明文 HLS、流式拉取全量字节并无损导出标准 MP4。
+支持抖音、B站、腾讯视频、小红书、快手、火山、爱奇艺、优酷、YouTube（仅非加密/非 DRM 公开流）及通用 MP4 / DASH / HLS 站点；输入视频或搜索页链接，一条 `capture` 命令即可自动拉起隔离 Chrome 走本地代理抓流、识别 DASH 双轨 / 明文 HLS / 索引 TS 分片并无损导出标准 MP4。
 
 ```bash
 # 抖音
@@ -19,9 +19,15 @@ cargo run -- capture "https://v.qq.com/x/page/x3300ciwy89.html" --timeout 60
 | 站点 | URL 解析与身份提取 | 流形态与 CDN 处理 | 限制与合规边界 |
 | :--- | :--- | :--- | :--- |
 | 抖音（`douyin.com`） | 解析 `modal_id` / `aweme_id` / 搜索词与 `/video/<id>` | DASH fMP4 双轨（HEVC/H.264 + AAC），`/video/tos/` 剥离边缘节点归一化 | 不绕过登录/人机验证 |
-| B站（`bilibili.com`） | 解析 `BV` / `av` / `ep` 与 `search.bilibili.com` 关键词 | DASH `.m4s` 双轨，自动剥离 `bilivideo.com` 镜像节点差异并携带 `Referer` | 高码率/大会员内容需本机登录态；不绕过 DRM |
-| 腾讯视频（`v.qq.com`） | 解析 `vid`（`/x/page/<vid>.html`、`/x/cover/.../<vid>.html`）与搜索词 | 明文 HLS（`.m3u8` + `.ts`）或 MP4，携带 `https://v.qq.com/` `Referer` | **明确拒绝**含 `#EXT-X-KEY` 加密 HLS 或 Widevine/FairPlay DRM 流 |
-| 通用站点 | 保留原 URL 与 `origin` 作为 `Referer` | 自动识别单轨 MP4/FLV、DASH 双轨与明文 HLS `.m3u8` | 遇到 `encv`/`enca` 或 `#EXT-X-KEY` 加密流自动中止并报错 |
+| B站（`bilibili.com`） | 解析 `BV` / `av` / `ep` 与 `search.bilibili.com` 关键词 | DASH `.m4s` 双轨，`/upgcxcode/` 兼容多镜像与第三方 MCDN 节点并补齐 `Referer` | 未登录默认 360P/480P；不绕过 DRM |
+| 腾讯视频（`v.qq.com`） | 解析 `vid`（`/x/page/<vid>.html`、`/x/cover/.../<vid>.html`）与搜索词 | 明文 HLS `.m3u8` 或索引 MPEG-TS 分片按 `index` 自动无损拼接 | **明确拒绝** `#EXT-X-KEY` 加密 HLS 与 Widevine/FairPlay DRM / VIP 付费墙 |
+| 小红书（`xiaohongshu.com`） | 解析 `/explore/<note_id>`、`/discovery/item/<id>` 与搜索词 | `xhscdn.com` MP4/HLS，剥离边缘节点差异并携带 `Referer` | 需登录的笔记请切 `proxy` 手动模式 |
+| 快手（`kuaishou.com`） | 解析 `/short-video/<photo_id>`、`/f/<id>` 与 `searchKey` | `kwimgs.com` / `yximgs.com` / `kwaicdn.com` MP4/HLS 边缘节点归一化 | 不绕过风控/验证码 |
+| 火山（`huoshan.com`） | 解析 `/item/<id>`、`/hotsoon/s/<id>`、`item_id` | 复用字节 `/video/tos/` TOS VOD 归一化与分片重组 | 仅非加密公开流 |
+| 爱奇艺（`iqiyi.com`） | 解析 `/v_<tvid>.html`、`/w_<tvid>.html` 与 `so.iqiyi.com/so/q_<kw>` | 支持明文 `.m3u8` / `.ts` / `.mp4`，自动携带 `Referer` | **明确拒绝**加密 HLS 与 DRM/VIP 内容 |
+| 优酷（`youku.com`） | 解析 `/v_show/id_<vid>.html` 与 `so.youku.com/search_video/q_<kw>` | 支持明文 `.m3u8` / `.ts` / `.mp4`，自动携带 `Referer` | **明确拒绝**加密 HLS 与 DRM/VIP 内容 |
+| YouTube（`youtube.com` / `youtu.be`） | 解析 `watch?v=`、`/shorts/<id>`、`youtu.be/<id>` 与 `search_query` | `googlevideo.com/videoplayback` 按 `(id, itag)` 归一化并解析 `?range=` + `clen` | 仅支持非 DRM 公开流；遇到 `encv`/`enca` 自动跳过 |
+| 通用站点 | 保留原 URL 与 `origin` 作为 `Referer` | 自动识别单轨 MP4/FLV、DASH 双轨、明文 HLS `.m3u8` 与索引 `.ts` | 遇到 `encv`/`enca` 或 `#EXT-X-KEY` 加密流自动中止并报错 |
 
 ## 环境依赖
 

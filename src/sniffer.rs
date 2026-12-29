@@ -50,8 +50,13 @@ pub fn is_media_response(content_type: &str, url: &str) -> bool {
         return true;
     }
 
+    if lower_url.contains("googlevideo.com/videoplayback") {
+        return true;
+    }
+
     if ct.starts_with("video/")
         || ct == "audio/mp4"
+        || ct == "audio/webm"
         || ct == "audio/mpeg"
         || ct == "application/vnd.apple.mpegurl"
         || ct == "application/x-mpegurl"
@@ -69,7 +74,12 @@ pub fn is_media_response(content_type: &str, url: &str) -> bool {
             || lower_url.contains("mime_type=video")
             || lower_url.contains("video_id=")
             || lower_url.contains("bilivideo.com")
-            || lower_url.contains("bilivideo.cn");
+            || lower_url.contains("bilivideo.cn")
+            || lower_url.contains("/upgcxcode/")
+            || lower_url.contains("xhscdn.com")
+            || lower_url.contains("kwaicdn.com")
+            || lower_url.contains("kwimgs.com")
+            || lower_url.contains("yximgs.com");
     }
 
     false
@@ -82,7 +92,7 @@ pub fn compute_stream_id(raw_url: &str) -> String {
         Ok(u) => {
             let host = u.host_str().unwrap_or_default();
             let path = u.path();
-            // 1. Douyin TOS VOD: strip rotating CDN edge host & signature prefix /<sig>/<ts>/video/tos/...
+            // 1. Douyin / Huoshan TOS VOD: strip rotating CDN edge host & signature prefix /<sig>/<ts>/video/tos/...
             if let Some(idx) = path.find("/video/tos/") {
                 let canonical_path = &path[idx..];
                 let video_id = u
@@ -93,12 +103,36 @@ pub fn compute_stream_id(raw_url: &str) -> String {
                     Some(vid) => format!("{canonical_path}?{vid}"),
                     None => canonical_path.to_string(),
                 }
-            } else if (host.contains("bilivideo.com") || host.contains("bilivideo.cn"))
+            } else if (host.contains("bilivideo.com")
+                || host.contains("bilivideo.cn")
+                || path.contains("/upgcxcode/"))
                 && path.contains(".m4s")
             {
-                // 2. Bilibili DASH .m4s: strip rotating mirror hostname (upos-sz-mirrorcos vs mirrorali)
+                // 2. Bilibili DASH .m4s: strip rotating mirror/MCDN hostname
                 let filename = path.rsplit('/').next().unwrap_or(path);
                 format!("bilibili/{filename}")
+            } else if host.contains("googlevideo.com") && path.contains("/videoplayback") {
+                // 3. YouTube DASH videoplayback: strip rotating rrN---sn-* host and volatile range= param
+                let id = u
+                    .query_pairs()
+                    .find(|(k, _)| k == "id" || k == "ei")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let itag = u
+                    .query_pairs()
+                    .find(|(k, _)| k == "itag")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                format!("youtube/{id}/itag={itag}")
+            } else if (host.contains("xhscdn.com")
+                || host.contains("kwaicdn.com")
+                || host.contains("kwimgs.com")
+                || host.contains("yximgs.com"))
+                && path.ends_with(".mp4")
+            {
+                // 4. Xiaohongshu / Kuaishou CDN: strip edge host differences
+                let filename = path.rsplit('/').next().unwrap_or(path);
+                format!("cdn-mp4/{filename}")
             } else {
                 let video_id = u
                     .query_pairs()
@@ -146,6 +180,23 @@ pub fn extension_for_content_type(content_type: &str, url: &str) -> &'static str
     }
 }
 
+/// Parse YouTube-style `?range=start-end` query param when `Content-Range` header is absent.
+pub fn parse_url_query_range(raw_url: &str) -> Option<(u64, u64, Option<u64>)> {
+    let u = Url::parse(raw_url).ok()?;
+    let range_val = u.query_pairs().find(|(k, _)| k == "range")?.1;
+    let (a, b) = range_val.split_once('-')?;
+    let start: u64 = a.parse().ok()?;
+    let end: u64 = b.parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = u
+        .query_pairs()
+        .find(|(k, _)| k == "clen")
+        .and_then(|(_, v)| v.parse::<u64>().ok());
+    Some((start, end, total))
+}
+
 /// Write a captured HTTP response payload (200 full or 206 partial) at the exact byte offset
 /// and update range coverage in SQLite.
 pub fn record_media_payload(
@@ -168,6 +219,8 @@ pub fn record_media_payload(
         .and_then(parse_content_range)
     {
         (cr.start, cr.end_inclusive, cr.total)
+    } else if let Some((s, e, t)) = parse_url_query_range(url) {
+        (s, e, t)
     } else {
         let len = body.len() as u64;
         if len == 0 {
@@ -224,8 +277,25 @@ pub async fn fetch_complete_stream(
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()?;
 
-    let referer = referer_for_stream_url(&rec.url);
-    let mut req_builder = client.get(&rec.url);
+    // For YouTube videoplayback URLs, strip volatile `range=` query param so full stream is fetched.
+    let fetch_url = if rec.url.contains("googlevideo.com/videoplayback") {
+        if let Ok(mut u) = Url::parse(&rec.url) {
+            let pairs: Vec<(String, String)> = u
+                .query_pairs()
+                .filter(|(k, _)| k != "range")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            u.query_pairs_mut().clear().extend_pairs(pairs);
+            u.to_string()
+        } else {
+            rec.url.clone()
+        }
+    } else {
+        rec.url.clone()
+    };
+
+    let referer = referer_for_stream_url(&fetch_url);
+    let mut req_builder = client.get(&fetch_url);
     if !referer.is_empty() {
         req_builder = req_builder.header(http::header::REFERER, referer);
     }
@@ -297,7 +367,28 @@ mod tests {
     fn normalizes_bilibili_cdn_m4s_across_mirror_hosts() {
         let a = compute_stream_id("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/123456-1-30080.m4s?e=111&uipk=5");
         let b = compute_stream_id("https://upos-sz-mirrorali.bilivideo.com/upgcxcode/12/34/123456-1-30080.m4s?e=222&uipk=5");
+        let c = compute_stream_id("https://node1.edge.mountaintoys.cn:4483/upgcxcode/12/34/123456-1-30080.m4s?e=333");
         assert_eq!(a, b);
+        assert_eq!(a, c);
+    }
+
+    #[test]
+    fn normalizes_youtube_videoplayback_and_parses_query_range() {
+        let u1 = "https://rr1---sn-abc.googlevideo.com/videoplayback?id=o-ABC123&itag=137&clen=5000000&range=0-1048575";
+        let u2 = "https://rr3---sn-xyz.googlevideo.com/videoplayback?id=o-ABC123&itag=137&clen=5000000&range=1048576-2097151";
+        assert_eq!(compute_stream_id(u1), compute_stream_id(u2));
+        assert_eq!(parse_url_query_range(u1), Some((0, 1_048_575, Some(5_000_000))));
+    }
+
+    #[test]
+    fn normalizes_xhs_and_kuaishou_cdn_mp4() {
+        let x1 = compute_stream_id("https://sns-video-bd.xhscdn.com/stream/110/259/01e7abc.mp4?sign=1");
+        let x2 = compute_stream_id("https://sns-video-hw.xhscdn.com/stream/110/259/01e7abc.mp4?sign=2");
+        assert_eq!(x1, x2);
+
+        let k1 = compute_stream_id("https://txmov2.a.kwimgs.com/upic/2026/12/demo.mp4?tag=1");
+        let k2 = compute_stream_id("https://alimov2.a.yximgs.com/upic/2026/12/demo.mp4?tag=2");
+        assert_eq!(k1, k2);
     }
 
     #[test]
