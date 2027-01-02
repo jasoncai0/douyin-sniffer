@@ -150,7 +150,23 @@ douyin-sniffer export <video_stream_id> --audio-stream-id <audio_stream_id>
 | `search` | 基于 SQLite FTS5 进行全文与多条件组合检索 |
 | `tag <stream_id>` | 手动补充标题、作者、标签等元数据以增强检索 |
 | `fetch <stream_id...>` | 对已抓到的分片流流式拉取完整字节 |
-| `export` | 调用 `ffmpeg -c copy` 无损导出标准 MP4 |
+| `export` | 调用 `ffmpeg -c copy` 无损导出标准 MP4（支持 `--upload-quark` 自动转存夸克网盘） |
+| `upload-quark <files...>` | 将本地导出的 MP4 等文件通过官方 `quarkclouddrive` CLI 转储到夸克网盘 |
+
+## 夸克网盘转储集成
+
+本机安装并登录 `quarkclouddrive` 官方 CLI 后，支持以下三种转储方式（自动探测 `quark-drive.cjs`，也可用 `--quark-cli` 或环境变量 `QUARK_DRIVE_CLI` 指定路径）：
+
+```bash
+# 1. 抓包导出后自动转储到夸克网盘指定目录
+douyin-sniffer capture "<视频URL>" --upload-quark --quark-parent-fid <目标目录FID>
+
+# 2. 对已抓到的流导出 MP4 并同步上传
+douyin-sniffer export <stream_id> --upload-quark --quark-parent-fid <目标目录FID>
+
+# 3. 直接上传任意本地已导出的视频文件
+douyin-sniffer upload-quark ./data/exports/douyin-7717582258579737896.mp4 --parent-fid <目标目录FID>
+```
 
 ## 运行测试
 

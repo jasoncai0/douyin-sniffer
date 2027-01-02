@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use douyin_sniffer::proxy::{ensure_ca_files, run_proxy, ActiveSessionContext};
+use douyin_sniffer::quark::{detect_quark_cli, upload_to_quark};
 use douyin_sniffer::remux::{remux_hls_url_to_mp4, remux_to_mp4};
 use douyin_sniffer::sniffer::fetch_complete_stream;
 use douyin_sniffer::storage::{MediaStore, SearchFilter};
@@ -60,6 +61,18 @@ enum Commands {
         /// Output MP4 file path
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Automatically upload the exported MP4 to Quark Drive after capture
+        #[arg(long)]
+        upload_quark: bool,
+
+        /// Optional Quark Drive target folder FID (omit to use Quark Drive default)
+        #[arg(long)]
+        quark_parent_fid: Option<String>,
+
+        /// Optional path to quark-drive.cjs (auto-detected if omitted)
+        #[arg(long)]
+        quark_cli: Option<PathBuf>,
     },
 
     /// Start the local HTTPS MITM proxy to sniff video streams and index metadata
@@ -147,6 +160,33 @@ enum Commands {
         /// Output MP4 file path (defaults to <data_dir>/exports/<id>.mp4)
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Automatically upload the exported MP4 to Quark Drive
+        #[arg(long)]
+        upload_quark: bool,
+
+        /// Optional Quark Drive target folder FID (omit to use Quark Drive default)
+        #[arg(long)]
+        quark_parent_fid: Option<String>,
+
+        /// Optional path to quark-drive.cjs (auto-detected if omitted)
+        #[arg(long)]
+        quark_cli: Option<PathBuf>,
+    },
+
+    /// Upload one or more local exported files to Quark Drive via the official CLI
+    UploadQuark {
+        /// Local file paths to upload
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+
+        /// Optional Quark Drive target folder FID (omit to use Quark Drive default)
+        #[arg(long)]
+        parent_fid: Option<String>,
+
+        /// Optional path to quark-drive.cjs (auto-detected if omitted)
+        #[arg(long)]
+        quark_cli: Option<PathBuf>,
     },
 }
 
@@ -189,6 +229,9 @@ async fn main() -> Result<()> {
             timeout,
             min_size,
             output,
+            upload_quark,
+            quark_parent_fid,
+            quark_cli,
         } => {
             let result = run_automated_capture(CaptureOptions {
                 url,
@@ -201,6 +244,20 @@ async fn main() -> Result<()> {
             })
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+
+            if upload_quark {
+                let cli_path = detect_quark_cli(quark_cli.as_deref())?;
+                let mp4_path = PathBuf::from(&result.output_mp4);
+                let uploaded = upload_to_quark(
+                    &cli_path,
+                    &[mp4_path.as_path()],
+                    quark_parent_fid.as_deref(),
+                    None,
+                    None,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&uploaded)?);
+            }
         }
 
         Commands::Proxy { addr, target_url } => {
@@ -293,6 +350,9 @@ async fn main() -> Result<()> {
             modal_id,
             audio_stream_id,
             output,
+            upload_quark,
+            quark_parent_fid,
+            quark_cli,
         } => {
             let store = MediaStore::open(&db_path)?;
             let record = if let Some(sid) = stream_id {
@@ -356,6 +416,31 @@ async fn main() -> Result<()> {
             store.set_exported_mp4(&record.stream_id, &out_path.to_string_lossy())?;
             println!("Exported MP4: {}", out_path.display());
             println!("{}", serde_json::to_string_pretty(&probe)?);
+
+            if upload_quark {
+                let cli_path = detect_quark_cli(quark_cli.as_deref())?;
+                let uploaded = upload_to_quark(
+                    &cli_path,
+                    &[out_path.as_path()],
+                    quark_parent_fid.as_deref(),
+                    None,
+                    None,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&uploaded)?);
+            }
+        }
+
+        Commands::UploadQuark {
+            files,
+            parent_fid,
+            quark_cli,
+        } => {
+            let cli_path = detect_quark_cli(quark_cli.as_deref())?;
+            let refs: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
+            let uploaded =
+                upload_to_quark(&cli_path, &refs, parent_fid.as_deref(), None, None).await?;
+            println!("{}", serde_json::to_string_pretty(&uploaded)?);
         }
     }
 
